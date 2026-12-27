@@ -14,9 +14,10 @@ from werkzeug.utils import redirect as _wz_redirect
 from werkzeug.wrappers import Response as BaseResponse
 
 from .globals import _cv_app
-from .globals import app_ctx
+from .globals import _cv_request
 from .globals import current_app
 from .globals import request
+from .globals import request_ctx
 from .globals import session
 from .signals import message_flashed
 
@@ -63,7 +64,7 @@ def stream_with_context(
     generator_or_function: t.Iterator[t.AnyStr] | t.Callable[..., t.Iterator[t.AnyStr]],
 ) -> t.Iterator[t.AnyStr] | t.Callable[[t.Iterator[t.AnyStr]], t.Iterator[t.AnyStr]]:
     """Wrap a response generator function so that it runs inside the current
-    request context. This keeps :data:`.request`, :data:`.session`, and :data:`.g`
+    request context. This keeps :data:`request`, :data:`session`, and :data:`g`
     available, even though at the point the generator runs the request context
     will typically have ended.
 
@@ -111,15 +112,22 @@ def stream_with_context(
         return update_wrapper(decorator, generator_or_function)  # type: ignore[arg-type]
 
     def generator() -> t.Iterator[t.AnyStr]:
-        if (ctx := _cv_app.get(None)) is None:
+        if (req_ctx := _cv_request.get(None)) is None:
             raise RuntimeError(
                 "'stream_with_context' can only be used when a request"
                 " context is active, such as in a view function."
             )
 
-        with ctx:
-            yield None  # type: ignore[misc]
+        app_ctx = _cv_app.get()
+        # Setup code below will run the generator to this point, so that the
+        # current contexts are recorded. The contexts must be pushed after,
+        # otherwise their ContextVar will record the wrong event loop during
+        # async view functions.
+        yield None  # type: ignore[misc]
 
+        # Push the app context first, so that the request context does not
+        # automatically create and push a different app context.
+        with app_ctx, req_ctx:
             try:
                 yield from gen
             finally:
@@ -127,9 +135,9 @@ def stream_with_context(
                 if hasattr(gen, "close"):
                     gen.close()
 
-    # Execute the generator to the sentinel value. This captures the current
-    # context and pushes it to preserve it. Further iteration will yield from
-    # the original iterator.
+    # Execute the generator to the sentinel value. This ensures the context is
+    # preserved in the generator's state. Further iteration will push the
+    # context and yield from the original iterator.
     wrapped_g = generator()
     next(wrapped_g)
     return wrapped_g
@@ -256,8 +264,8 @@ def redirect(
         Calls ``current_app.redirect`` if available instead of always
         using Werkzeug's default ``redirect``.
     """
-    if (ctx := _cv_app.get(None)) is not None:
-        return ctx.app.redirect(location, code=code)
+    if current_app:
+        return current_app.redirect(location, code=code)
 
     return _wz_redirect(location, code=code, Response=Response)
 
@@ -279,8 +287,8 @@ def abort(code: int | BaseResponse, *args: t.Any, **kwargs: t.Any) -> t.NoReturn
         Calls ``current_app.aborter`` if available instead of always
         using Werkzeug's default ``abort``.
     """
-    if (ctx := _cv_app.get(None)) is not None:
-        ctx.app.aborter(code, *args, **kwargs)
+    if current_app:
+        current_app.aborter(code, *args, **kwargs)
 
     _wz_abort(code, *args, **kwargs)
 
@@ -332,7 +340,7 @@ def flash(message: str, category: str = "message") -> None:
     flashes = session.get("_flashes", [])
     flashes.append((category, message))
     session["_flashes"] = flashes
-    app = current_app._get_current_object()
+    app = current_app._get_current_object()  # type: ignore
     message_flashed.send(
         app,
         _async_wrapper=app.ensure_sync,
@@ -372,10 +380,10 @@ def get_flashed_messages(
     :param category_filter: filter of categories to limit return values.  Only
                             categories in the list will be returned.
     """
-    flashes = app_ctx._flashes
+    flashes = request_ctx.flashes
     if flashes is None:
         flashes = session.pop("_flashes") if "_flashes" in session else []
-        app_ctx._flashes = flashes
+        request_ctx.flashes = flashes
     if category_filter:
         flashes = list(filter(lambda f: f[0] in category_filter, flashes))
     if not with_categories:
@@ -384,16 +392,14 @@ def get_flashed_messages(
 
 
 def _prepare_send_file_kwargs(**kwargs: t.Any) -> dict[str, t.Any]:
-    ctx = app_ctx._get_current_object()
-
     if kwargs.get("max_age") is None:
-        kwargs["max_age"] = ctx.app.get_send_file_max_age
+        kwargs["max_age"] = current_app.get_send_file_max_age
 
     kwargs.update(
-        environ=ctx.request.environ,
-        use_x_sendfile=ctx.app.config["USE_X_SENDFILE"],
-        response_class=ctx.app.response_class,
-        _root_path=ctx.app.root_path,
+        environ=request.environ,
+        use_x_sendfile=current_app.config["USE_X_SENDFILE"],
+        response_class=current_app.response_class,
+        _root_path=current_app.root_path,
     )
     return kwargs
 
